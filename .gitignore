@@ -1,6 +1,7 @@
 node_modules/
 dist/
 coverage/
+my-docs/
 *.js.map
 *.tgz
 .env

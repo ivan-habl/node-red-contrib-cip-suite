@@ -9,14 +9,39 @@
  * - Instance: 0x01
  */
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.PCCC_FNC = exports.PCCC_CMD = void 0;
+exports.PCCC_FNC = exports.PCCC_CMD = exports.PCCC_ERR = void 0;
+exports.pcccError = pcccError;
+exports.isPcccConnectionError = isPcccConnectionError;
 exports.parsePCCCAddress = parsePCCCAddress;
 exports.buildPCCCReadCommand = buildPCCCReadCommand;
 exports.buildPCCCWriteCommand = buildPCCCWriteCommand;
 exports.parsePCCCReadResponse = parsePCCCReadResponse;
 exports.buildCIPPcccMessage = buildCIPPcccMessage;
 exports.pcccTypeName = pcccTypeName;
+exports.getResponseElementSize = getResponseElementSize;
+exports.parsePCCCAddressList = parsePCCCAddressList;
+exports.normalizePCCCBatch = normalizePCCCBatch;
 const types_1 = require("./types");
+const utils_1 = require("./utils");
+/**
+ * Error codes attached to PCCC endpoint errors so callers can distinguish
+ * transport/timeout failures (fail-fast) from per-address PLC refusals.
+ */
+exports.PCCC_ERR = {
+    CONNECTION: "PCCC_CONNECTION",
+    TIMEOUT: "PCCC_TIMEOUT",
+    STATUS: "PCCC_STATUS",
+};
+function pcccError(message, code) {
+    const err = new Error(message);
+    err.code = code;
+    return err;
+}
+function isPcccConnectionError(err) {
+    return Boolean(err &&
+        typeof err === "object" &&
+        (err.code === exports.PCCC_ERR.CONNECTION || err.code === exports.PCCC_ERR.TIMEOUT));
+}
 /**
  * File type letter → PCCCFileType mapping.
  */
@@ -306,5 +331,100 @@ function pcccTypeName(addr) {
         ST: "String", A: "ASCII", L: "Long",
     };
     return names[addr.typeLetter] || "Unknown";
+}
+/**
+ * Response element byte size for a PCCC address.
+ * Timer/Counter/Control sub-elements return a single 2-byte word.
+ */
+function getResponseElementSize(addr) {
+    if ((addr.fileType === types_1.PCCCFileType.TIMER ||
+        addr.fileType === types_1.PCCCFileType.COUNTER ||
+        addr.fileType === types_1.PCCCFileType.CONTROL) &&
+        addr.subElement > 0) {
+        return 2;
+    }
+    return addr.elementSize;
+}
+/**
+ * Parse a newline- or comma-separated list of PCCC addresses, with optional `alias=address` entries.
+ * Returns `[]` for blank input, `string[]` when no aliases are present, or `Record<string, string>`
+ * when any entry defines an alias.
+ */
+function parsePCCCAddressList(text) {
+    const rawEntries = String(text || "")
+        .split(/[\r\n,]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+    if (rawEntries.length === 0) {
+        return [];
+    }
+    let hasAlias = false;
+    const parsed = [];
+    const seenKeys = new Set();
+    for (const entry of rawEntries) {
+        const eqIndex = entry.indexOf("=");
+        let key;
+        let address;
+        if (eqIndex !== -1) {
+            hasAlias = true;
+            key = entry.slice(0, eqIndex).trim();
+            address = entry.slice(eqIndex + 1).trim();
+            if (!key) {
+                throw new Error(`Empty alias in PCCC address entry "${entry}"`);
+            }
+            if (!address) {
+                throw new Error(`Empty address for alias "${key}"`);
+            }
+        }
+        else {
+            key = entry;
+            address = entry;
+        }
+        if (seenKeys.has(key)) {
+            throw new Error(`Duplicate key "${key}" in PCCC address list`);
+        }
+        seenKeys.add(key);
+        parsed.push({ key, address });
+    }
+    if (!hasAlias) {
+        return parsed.map((item) => item.address);
+    }
+    const map = {};
+    for (const item of parsed) {
+        map[item.key] = item.address;
+    }
+    return map;
+}
+/**
+ * Normalize a batch input (non-empty string array or non-empty plain object of strings)
+ * into an ordered `{ key, address }[]` list.
+ */
+function normalizePCCCBatch(input) {
+    if (Array.isArray(input)) {
+        if (input.length === 0) {
+            throw new Error("Batch addresses array must not be empty");
+        }
+        return input.map((item, idx) => {
+            if (typeof item !== "string" || item.trim().length === 0) {
+                throw new Error(`Batch addresses[${idx}] must be a non-empty string`);
+            }
+            const trimmed = item.trim();
+            return { key: trimmed, address: trimmed };
+        });
+    }
+    if ((0, utils_1.isPlainObject)(input)) {
+        const keys = Object.keys(input);
+        if (keys.length === 0) {
+            throw new Error("Batch addresses object must not be empty");
+        }
+        return keys.map((key) => {
+            const val = input[key];
+            if (typeof val !== "string" || val.trim().length === 0) {
+                throw new Error(`Batch address for key "${key}" must be a non-empty string`);
+            }
+            return { key, address: val.trim() };
+        });
+    }
+    throw new Error("Batch addresses must be a non-empty array of strings or a plain object mapping aliases to address strings");
 }
 //# sourceMappingURL=pccc-utils.js.map

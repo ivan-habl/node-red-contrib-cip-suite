@@ -58,12 +58,17 @@
     <dd>Whether the write was successful.</dd>
     <dt>payload.address <span class="property-type">string</span></dt>
     <dd>The address that was written.</dd>
+    <dt>payload.value <span class="property-type">*</span></dt>
+    <dd>The value that was written.</dd>
+    <dt class="optional">payload.error <span class="property-type">string</span></dt>
+    <dd>Error message when <code>payload.success</code> is <code>false</code>. Address-parsing errors and attempted PLC/write failures raise an error for Catch nodes and emit an output message with <code>payload.success: false</code>; preflight failures (disconnected endpoint, missing address, or empty/<code>null</code>/<code>undefined</code> value) raise an error for Catch nodes without sending an output message.</dd>
     <dt>payload.timestamp <span class="property-type">number</span></dt>
     <dd>Unix timestamp (ms) of the write.</dd>
   </dl>
   <h3>Details</h3>
   <p>Writes a value to the specified PCCC address. The data type is determined automatically from
   the address prefix (N = integer, F = float, B = binary, etc.).</p>
+  <p><b>Errors:</b> Preflight validation failures (disconnected endpoint, missing address, or empty/<code>null</code>/<code>undefined</code> value) raise an error for Catch nodes and return without sending an output message. Invalid PCCC address syntax or attempted PLC/write failures raise an error for Catch nodes and emit an output message with <code>payload.success: false</code> and <code>payload.error</code>.</p>
   <h3>Static Value</h3>
   <p>Enable <b>Static Value</b> to always write the configured value regardless of <code>msg.payload</code>.
   This is useful for reset buttons, initialization flows, or fixed setpoints.</p>
@@ -75,5 +80,5 @@
     <li><code>N7:0/15</code> - Write bit 15 of integer N7:0</li>
   </ul>
   <p>Set <code>msg.payload</code> to <code>true</code>/<code>false</code> or <code>1</code>/<code>0</code> for bit writes.</p>
-  <p>Backpressure is applied: if a write is already in-flight, subsequent messages are dropped with a warning.</p>
+  <p>Backpressure is applied: if a write is already in-flight, subsequent messages are dropped without error.</p>
 </script>

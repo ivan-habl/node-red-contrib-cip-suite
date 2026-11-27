@@ -72,15 +72,17 @@
   <p>Reads a tag value from an Allen-Bradley PLC via EtherNet/IP (CIP).</p>
   <h3>Inputs</h3>
   <p>An incoming message triggers a read. Set <code>msg.tagName</code> to override the configured tag.</p>
-  <p>For batch reads, set <code>msg.tags</code> to an array of tag name strings. Plain tags are read
-  together in one operation; arrays and UDTs are read individually, since they need their own
-  element count or structure decoding.</p>
+  <p>For batch reads, set <code>msg.tags</code> to an array of tag name strings. Plain scalar tags are read
+  together via <code>readTagGroup</code>; arrays, UDT/STRUCT tags, bit accesses, ranges, and reads when Data Type is
+  <code>ARRAY</code> or <code>STRUCT</code> are read individually.</p>
   <h3>Outputs</h3>
   <dl class="message-properties">
     <dt>payload <span class="property-type">*</span></dt>
     <dd>The tag value read from the PLC. For batch reads, an array of
-    <code>{ tagName, value, type }</code> objects, one per requested tag, each carrying an
-    <code>error</code> string instead of a value if that tag could not be read.</dd>
+    <code>{ tagName, value, type }</code> objects, one per requested tag. Individually read entries
+    (arrays, UDT/STRUCT tags, bit accesses, ranges, or when Data Type is <code>ARRAY</code>/<code>STRUCT</code>)
+    carry an <code>error</code> string with <code>value: null</code> and <code>type: ""</code> if that entry fails;
+    if the grouped read of plain scalar tags fails, the whole batch fails and raises a Catch error with no output message.</dd>
     <dt>tagName <span class="property-type">string</span></dt>
     <dd>The name of the tag that was read.</dd>
     <dt>dataType <span class="property-type">string</span></dt>

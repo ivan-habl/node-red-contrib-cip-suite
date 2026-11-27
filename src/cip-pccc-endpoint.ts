@@ -10,7 +10,7 @@
  */
 
 import * as net from "net";
-import { buildCIPPcccMessage } from "./pccc-utils";
+import { buildCIPPcccMessage, PCCC_ERR, pcccError } from "./pccc-utils";
 import { CipPcccEndpointConfig } from "./types";
 import { describeCipError } from "./utils";
 
@@ -152,7 +152,7 @@ module.exports = function (RED: any) {
             node._broadcast("pccc:error", err);
             node._broadcast("pccc:disconnected");
           }
-          node._rejectAllPending(new Error("Connection lost"));
+          node._rejectAllPending(pcccError("Connection lost", PCCC_ERR.CONNECTION));
           node._scheduleRetry();
         });
 
@@ -162,7 +162,7 @@ module.exports = function (RED: any) {
           node.connecting = false;
           node._socket = null;
           node._sessionHandle = 0;
-          node._rejectAllPending(new Error("Connection closed"));
+          node._rejectAllPending(pcccError("Connection closed", PCCC_ERR.CONNECTION));
           if (wasConnected && !node._closing) {
             node._broadcast("pccc:disconnected");
             node._scheduleRetry();
@@ -286,13 +286,13 @@ module.exports = function (RED: any) {
             if (pending) {
               clearTimeout(pending.timer);
               node._pendingRequests.delete(tns);
-              pending.reject(new Error(errMsg));
+              pending.reject(pcccError(errMsg, PCCC_ERR.STATUS));
               return;
             }
           }
         }
         // Reject oldest pending if we can't find TNS
-        node._rejectOldest(new Error(errMsg));
+        node._rejectOldest(pcccError(errMsg, PCCC_ERR.STATUS));
         return;
       }
 
@@ -330,7 +330,7 @@ module.exports = function (RED: any) {
           const extSts = responseData[pcccOffset + 4];
           errMsg += ` EXT_STS=0x${extSts.toString(16)}`;
         }
-        pending.reject(new Error(errMsg));
+        pending.reject(pcccError(errMsg, PCCC_ERR.STATUS));
         return;
       }
 
@@ -374,7 +374,7 @@ module.exports = function (RED: any) {
     ): Promise<Buffer> {
       return new Promise<Buffer>((resolve, reject) => {
         if (!node.connected || !node._socket) {
-          return reject(new Error("Not connected"));
+          return reject(pcccError("Not connected", PCCC_ERR.CONNECTION));
         }
 
         const tns = node._nextTNS();
@@ -383,7 +383,7 @@ module.exports = function (RED: any) {
 
         const timer = setTimeout(() => {
           node._pendingRequests.delete(tns);
-          reject(new Error(`PCCC request timeout (TNS=${tns})`));
+          reject(pcccError(`PCCC request timeout (TNS=${tns})`, PCCC_ERR.TIMEOUT));
         }, node.connTimeout);
 
         node._pendingRequests.set(tns, { resolve, reject, timer });
@@ -393,7 +393,7 @@ module.exports = function (RED: any) {
         } catch (err: any) {
           clearTimeout(timer);
           node._pendingRequests.delete(tns);
-          reject(new Error(`Socket write error: ${describeCipError(err)}`));
+          reject(pcccError(`Socket write error: ${describeCipError(err)}`, PCCC_ERR.CONNECTION));
         }
       });
     };
@@ -413,7 +413,7 @@ module.exports = function (RED: any) {
     node.disconnect = async function () {
       clearTimeout(node._retryTimer);
       node._retryTimer = null;
-      node._rejectAllPending(new Error("Disconnecting"));
+      node._rejectAllPending(pcccError("Disconnecting", PCCC_ERR.CONNECTION));
       if (node._socket) {
         try {
           node._socket.destroy();

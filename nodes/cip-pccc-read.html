@@ -7,6 +7,7 @@
       endpoint: { value: "", type: "cip-pccc-endpoint", required: true },
       address: { value: "N7:0" },
       count: { value: 1 },
+      addresses: { value: "" },
       pollInterval: { value: 0 }
     },
     inputs: 1,
@@ -14,7 +15,21 @@
     icon: "cip.svg",
     paletteLabel: "pccc read",
     label: function () {
-      return this.name || this.address || "pccc read";
+      return this.name || (this.addresses && this.addresses.trim() ? "pccc batch" : this.address) || "pccc read";
+    },
+    oneditprepare: function () {
+      var $addresses = $("#node-input-addresses");
+      var $singleRows = $("#node-input-address, #node-input-count").closest(".form-row");
+      var $hint = $("#node-pccc-batch-hint");
+
+      function updateBatchState() {
+        var hasBatch = ($addresses.val() || "").trim().length > 0;
+        $singleRows.css("opacity", hasBatch ? 0.45 : 1);
+        $hint.toggle(hasBatch);
+      }
+
+      $addresses.on("input change", updateBatchState);
+      updateBatchState();
     }
   });
 </script>
@@ -36,6 +51,14 @@
     <label for="node-input-count"><i class="fa fa-sort-numeric-asc"></i> Count</label>
     <input type="number" id="node-input-count" placeholder="1" />
   </div>
+  <div class="form-tips" id="node-pccc-batch-hint" style="display:none; margin-bottom:10px;">
+    Batch addresses are configured below; single <b>Address</b> and <b>Count</b> above are ignored for configured batch reads.
+  </div>
+  <div class="form-row">
+    <label for="node-input-addresses" style="vertical-align:top;"><i class="fa fa-list"></i> Addresses</label>
+    <textarea id="node-input-addresses" rows="4" style="width:70%; font-family:monospace;"
+      placeholder="cycle_count=N7:0&#10;temperature=F8:5&#10;B3:0/5"></textarea>
+  </div>
   <div class="form-row">
     <label for="node-input-pollInterval"><i class="fa fa-clock-o"></i> Poll (ms)</label>
     <input type="number" id="node-input-pollInterval" placeholder="0 = trigger only" />
@@ -43,18 +66,44 @@
 </script>
 
 <script type="text/html" data-help-name="cip-pccc-read">
-  <p>Reads data from a legacy Allen-Bradley PLC (SLC 500, MicroLogix, PLC-5) using PCCC over EtherNet/IP.</p>
+  <p>Reads data from a legacy Allen-Bradley PLC (SLC 500, MicroLogix, PLC-5) using PCCC over EtherNet/IP.
+  Supports single-address reads (including multi-element counts) and heterogeneous batch reads.</p>
   <h3>Inputs</h3>
-  <p>An incoming message triggers a read. Override the address via <code>msg.address</code>.</p>
+  <p>An incoming message triggers a read. Input precedence is:</p>
+  <ol>
+    <li><code>msg.addresses</code> — batch read using an array of addresses (<code>["N7:0", "F8:5"]</code>) or an alias map (<code>{ cycle_count: "N7:0", temp: "F8:5" }</code>).</li>
+    <li><code>msg.address</code> — single-address read (uses single output format; <code>msg.count</code> overrides configured <b>Count</b> when provided, otherwise configured <b>Count</b> is used).</li>
+    <li>Configured <b>Addresses</b> — batch read using the newline- or comma-separated list (optional <code>alias=address</code> per entry).</li>
+    <li>Configured <b>Address</b> — single-address read using the configured <b>Address</b> and <b>Count</b> (<code>msg.count</code> overrides configured <b>Count</b> when provided).</li>
+  </ol>
+  <p>In batch mode, <code>msg.count</code> is ignored; each batch entry reads one element.</p>
   <h3>Outputs</h3>
+  <h4>Single Mode</h4>
   <dl class="message-properties">
     <dt>payload <span class="property-type">*</span></dt>
-    <dd>The value(s) read. Single element returns a scalar; count &gt; 1 returns an array.</dd>
+    <dd>The value(s) read. When Count is 1, returns one decoded element (a scalar, or a <code>{ CTL, PRE, ACC }</code> object for full Timer/Counter/Control elements); when Count &gt; 1, returns an array of decoded elements.</dd>
     <dt>address <span class="property-type">string</span></dt>
     <dd>The PCCC address that was read.</dd>
+    <dt>fileType <span class="property-type">string</span></dt>
+    <dd>Human-readable PCCC file type name.</dd>
     <dt>timestamp <span class="property-type">number</span></dt>
     <dd>Unix timestamp (ms) of the read.</dd>
   </dl>
+  <h4>Batch Mode</h4>
+  <dl class="message-properties">
+    <dt>payload <span class="property-type">object</span></dt>
+    <dd>An object mapping each alias (or trimmed address when no alias is given) to its read value, or <code>null</code> if that entry failed. Alias keys are stored as plain JavaScript object properties, so avoid reserved property names such as <code>__proto__</code>.</dd>
+    <dt>addresses <span class="property-type">array | object</span></dt>
+    <dd>The address list or alias map that was read.</dd>
+    <dt>timestamp <span class="property-type">number</span></dt>
+    <dd>Unix timestamp (ms) when the batch completed.</dd>
+    <dt class="optional">errors <span class="property-type">object</span></dt>
+    <dd>Present only when one or more entries failed with a per-address error (invalid address or PLC status error), mapping each failed key to an error string.</dd>
+  </dl>
+  <h3>Details</h3>
+  <p><b>Sequential reads:</b> Within a batch, entries are awaited sequentially one after another over the node's PCCC TCP session rather than firing concurrent bursts from the batch.</p>
+  <p><b>Batch validation vs. partial failure:</b> <code>msg.addresses</code> must be a non-empty array of non-empty strings or a non-empty plain object whose values are all non-empty strings; invalid containers, empty arrays/objects, or blank/non-string entries fail the entire batch before any PLC reads (no message is sent and an error is raised for Catch nodes). Once normalized, an invalid PCCC address string or PLC status refusal affects only that entry (<code>payload[key] = null</code> and <code>msg.errors[key]</code> is set) while remaining entries continue. A connection loss or request timeout fails fast with no output message.</p>
+  <p><b>Config list syntax:</b> Separate entries by newlines or commas. Use <code>alias=address</code> to name output keys (e.g. <code>temperature=F8:5</code>). Plain entries mixed into an aliased list use the address string as their key. Empty aliases, empty address values after <code>=</code>, or duplicate keys fail initialization (setting an error status, raising <code>node.error</code>, and clearing the configured batch list so triggers without <code>msg.addresses</code>/<code>msg.address</code> fall back to the configured single <b>Address</b> and <b>Count</b>).</p>
   <h3>PCCC Addressing</h3>
   <p>PCCC uses file-based addressing. The format is <code>FileType</code><code>FileNumber</code><code>:Element</code>.</p>
   <table>
@@ -70,8 +119,9 @@
     <tr><td>String</td><td>ST</td><td><code>ST9:0</code></td><td>String file 9, element 0</td></tr>
     <tr><td>Long</td><td>L</td><td><code>L10:0</code></td><td>Long integer file 10, element 0</td></tr>
   </table>
-  <h3>Polling</h3>
+  <h3>Polling &amp; Backpressure</h3>
   <p>Set a poll interval (in milliseconds) for periodic reads, or leave at 0 for trigger-only mode.
-  Backpressure is applied: if a read is already in-flight, subsequent poll ticks are skipped.</p>
-  <p>Set <b>Count</b> to read multiple consecutive elements starting from the given address.</p>
+  Polling uses configured <b>Addresses</b> when set, otherwise configured <b>Address</b>.
+  Backpressure is applied: if a read is already in-flight, incoming triggers are dropped without error and poll ticks are skipped.</p>
+  <p>Set <b>Count</b> to read multiple consecutive elements starting from the given address (single mode only).</p>
 </script>

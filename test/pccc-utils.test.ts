@@ -5,6 +5,12 @@ import {
   parsePCCCReadResponse,
   buildCIPPcccMessage,
   pcccTypeName,
+  getResponseElementSize,
+  parsePCCCAddressList,
+  normalizePCCCBatch,
+  PCCC_ERR,
+  pcccError,
+  isPcccConnectionError,
 } from "../src/pccc-utils";
 import { PCCCFileType } from "../src/types";
 
@@ -320,5 +326,118 @@ describe("pcccTypeName", () => {
     expect(pcccTypeName(parsePCCCAddress("I:0"))).toBe("Input");
     expect(pcccTypeName(parsePCCCAddress("S:0"))).toBe("Status");
     expect(pcccTypeName(parsePCCCAddress("ST9:0"))).toBe("String");
+  });
+});
+
+// ── getResponseElementSize ──
+
+describe("getResponseElementSize", () => {
+  it("returns 2 for timer/counter/control sub-elements", () => {
+    expect(getResponseElementSize(parsePCCCAddress("T4:0.ACC"))).toBe(2);
+    expect(getResponseElementSize(parsePCCCAddress("C5:0.PRE"))).toBe(2);
+    expect(getResponseElementSize(parsePCCCAddress("T4:0"))).toBe(6);
+    expect(getResponseElementSize(parsePCCCAddress("F8:0"))).toBe(4);
+  });
+});
+
+// ── parsePCCCAddressList ──
+
+describe("parsePCCCAddressList", () => {
+  it("returns empty array for blank input", () => {
+    expect(parsePCCCAddressList("")).toEqual([]);
+    expect(parsePCCCAddressList("   \n , \r\n  ")).toEqual([]);
+  });
+
+  it("parses newline- and comma-separated addresses as array", () => {
+    expect(parsePCCCAddressList("N7:0\nF8:5, B3:0/5\r\nT4:0.ACC,")).toEqual([
+      "N7:0",
+      "F8:5",
+      "B3:0/5",
+      "T4:0.ACC",
+    ]);
+  });
+
+  it("parses alias=address entries into an object", () => {
+    expect(
+      parsePCCCAddressList("cycle_count=N7:0\ntemperature=F8:5, running=B3:0/5")
+    ).toEqual({
+      cycle_count: "N7:0",
+      temperature: "F8:5",
+      running: "B3:0/5",
+    });
+  });
+
+  it("uses address as key for plain entries in a mixed list", () => {
+    expect(parsePCCCAddressList("cycle_count=N7:0\nB3:0/5")).toEqual({
+      cycle_count: "N7:0",
+      "B3:0/5": "B3:0/5",
+    });
+  });
+
+  it("splits on the first '=' only", () => {
+    expect(parsePCCCAddressList("a = N7:0=extra")).toEqual({
+      a: "N7:0=extra",
+    });
+  });
+
+  it("throws on empty alias", () => {
+    expect(() => parsePCCCAddressList("=N7:0")).toThrow("Empty alias");
+  });
+
+  it("throws on empty address", () => {
+    expect(() => parsePCCCAddressList("temp=")).toThrow("Empty address");
+  });
+
+  it("throws on duplicate keys in array or map", () => {
+    expect(() => parsePCCCAddressList("N7:0\nN7:0")).toThrow("Duplicate key");
+    expect(() => parsePCCCAddressList("temp=N7:0, temp=F8:5")).toThrow("Duplicate key");
+    expect(() => parsePCCCAddressList("N7:0=F8:0, N7:0")).toThrow("Duplicate key");
+  });
+});
+
+// ── normalizePCCCBatch ──
+
+describe("normalizePCCCBatch", () => {
+  it("normalizes array of strings with trimmed keys preserving case", () => {
+    expect(normalizePCCCBatch([" N7:0 ", "f8:5"])).toEqual([
+      { key: "N7:0", address: "N7:0" },
+      { key: "f8:5", address: "f8:5" },
+    ]);
+  });
+
+  it("normalizes plain object map", () => {
+    expect(normalizePCCCBatch({ count: " N7:0", temp: "F8:5 " })).toEqual([
+      { key: "count", address: "N7:0" },
+      { key: "temp", address: "F8:5" },
+    ]);
+  });
+
+  it("throws on invalid inputs", () => {
+    expect(() => normalizePCCCBatch(null)).toThrow();
+    expect(() => normalizePCCCBatch(undefined)).toThrow();
+    expect(() => normalizePCCCBatch("N7:0")).toThrow();
+    expect(() => normalizePCCCBatch(42)).toThrow();
+    expect(() => normalizePCCCBatch([])).toThrow();
+    expect(() => normalizePCCCBatch({})).toThrow();
+    expect(() => normalizePCCCBatch(["N7:0", ""])).toThrow();
+    expect(() => normalizePCCCBatch(["N7:0", 123 as any])).toThrow();
+    expect(() => normalizePCCCBatch({ a: "" })).toThrow();
+    expect(() => normalizePCCCBatch({ a: 123 })).toThrow();
+    expect(() => normalizePCCCBatch(new Date())).toThrow();
+  });
+});
+
+// ── isPcccConnectionError ──
+
+describe("isPcccConnectionError", () => {
+  it("classifies connection and timeout errors as connection-class", () => {
+    expect(isPcccConnectionError(pcccError("Not connected", PCCC_ERR.CONNECTION))).toBe(true);
+    expect(isPcccConnectionError(pcccError("Timeout", PCCC_ERR.TIMEOUT))).toBe(true);
+  });
+
+  it("does not classify status or plain errors as connection-class", () => {
+    expect(isPcccConnectionError(pcccError("STS=0x10", PCCC_ERR.STATUS))).toBe(false);
+    expect(isPcccConnectionError(new Error("Invalid PCCC address"))).toBe(false);
+    expect(isPcccConnectionError(null)).toBe(false);
   });
 });

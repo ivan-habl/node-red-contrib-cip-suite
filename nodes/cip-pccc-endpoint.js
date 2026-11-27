@@ -162,7 +162,7 @@ module.exports = function (RED) {
                         node._broadcast("pccc:error", err);
                         node._broadcast("pccc:disconnected");
                     }
-                    node._rejectAllPending(new Error("Connection lost"));
+                    node._rejectAllPending((0, pccc_utils_1.pcccError)("Connection lost", pccc_utils_1.PCCC_ERR.CONNECTION));
                     node._scheduleRetry();
                 });
                 socket.on("close", () => {
@@ -171,7 +171,7 @@ module.exports = function (RED) {
                     node.connecting = false;
                     node._socket = null;
                     node._sessionHandle = 0;
-                    node._rejectAllPending(new Error("Connection closed"));
+                    node._rejectAllPending((0, pccc_utils_1.pcccError)("Connection closed", pccc_utils_1.PCCC_ERR.CONNECTION));
                     if (wasConnected && !node._closing) {
                         node._broadcast("pccc:disconnected");
                         node._scheduleRetry();
@@ -287,13 +287,13 @@ module.exports = function (RED) {
                         if (pending) {
                             clearTimeout(pending.timer);
                             node._pendingRequests.delete(tns);
-                            pending.reject(new Error(errMsg));
+                            pending.reject((0, pccc_utils_1.pcccError)(errMsg, pccc_utils_1.PCCC_ERR.STATUS));
                             return;
                         }
                     }
                 }
                 // Reject oldest pending if we can't find TNS
-                node._rejectOldest(new Error(errMsg));
+                node._rejectOldest((0, pccc_utils_1.pcccError)(errMsg, pccc_utils_1.PCCC_ERR.STATUS));
                 return;
             }
             if (cipReply.length <= dataOffset)
@@ -326,7 +326,7 @@ module.exports = function (RED) {
                     const extSts = responseData[pcccOffset + 4];
                     errMsg += ` EXT_STS=0x${extSts.toString(16)}`;
                 }
-                pending.reject(new Error(errMsg));
+                pending.reject((0, pccc_utils_1.pcccError)(errMsg, pccc_utils_1.PCCC_ERR.STATUS));
                 return;
             }
             // PCCC response data starts after cmd(1) + sts(1) + tns(2) = 4 bytes
@@ -361,14 +361,14 @@ module.exports = function (RED) {
         node.sendPCCC = function (cmd, fnc, data) {
             return new Promise((resolve, reject) => {
                 if (!node.connected || !node._socket) {
-                    return reject(new Error("Not connected"));
+                    return reject((0, pccc_utils_1.pcccError)("Not connected", pccc_utils_1.PCCC_ERR.CONNECTION));
                 }
                 const tns = node._nextTNS();
                 const cipMessage = (0, pccc_utils_1.buildCIPPcccMessage)(cmd, fnc, data, tns);
                 const packet = buildSendRRDataPacket(cipMessage, node._sessionHandle);
                 const timer = setTimeout(() => {
                     node._pendingRequests.delete(tns);
-                    reject(new Error(`PCCC request timeout (TNS=${tns})`));
+                    reject((0, pccc_utils_1.pcccError)(`PCCC request timeout (TNS=${tns})`, pccc_utils_1.PCCC_ERR.TIMEOUT));
                 }, node.connTimeout);
                 node._pendingRequests.set(tns, { resolve, reject, timer });
                 try {
@@ -377,7 +377,7 @@ module.exports = function (RED) {
                 catch (err) {
                     clearTimeout(timer);
                     node._pendingRequests.delete(tns);
-                    reject(new Error(`Socket write error: ${(0, utils_1.describeCipError)(err)}`));
+                    reject((0, pccc_utils_1.pcccError)(`Socket write error: ${(0, utils_1.describeCipError)(err)}`, pccc_utils_1.PCCC_ERR.CONNECTION));
                 }
             });
         };
@@ -395,7 +395,7 @@ module.exports = function (RED) {
         node.disconnect = async function () {
             clearTimeout(node._retryTimer);
             node._retryTimer = null;
-            node._rejectAllPending(new Error("Disconnecting"));
+            node._rejectAllPending((0, pccc_utils_1.pcccError)("Disconnecting", pccc_utils_1.PCCC_ERR.CONNECTION));
             if (node._socket) {
                 try {
                     node._socket.destroy();

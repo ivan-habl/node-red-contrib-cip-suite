@@ -47,7 +47,7 @@ All nodes appear under the **CIP Suite** category with a grey CIP icon.
 | Node | Type | Description |
 |------|------|-------------|
 | **cip-pccc-endpoint** | Config | Raw TCP session with EtherNet/IP + PCCC encapsulation. Transaction-based request/response matching. |
-| **cip-pccc-read** | In/Out | Read PCCC addresses: `N7:0`, `F8:0`, `B3:0/5`, `T4:0.ACC`, `S:1/5`. Multi-element reads, polling. |
+| **cip-pccc-read** | In/Out | Read PCCC addresses: `N7:0`, `F8:0`, `B3:0/5`, `T4:0.ACC`, `S:1/5`. Multi-element reads, heterogeneous batch reads (array or alias map), polling. |
 | **cip-pccc-write** | In/Out | Write PCCC addresses with bit-level read-modify-write support. |
 
 ### Advanced CIP Object Nodes
@@ -340,7 +340,8 @@ Both require the `cip-endpoint.read` permission where `adminAuth` is configured.
 |-------|-------|---------|
 | Green | dot | Connected / OK |
 | Yellow | ring | Connecting / warning |
-| Red | ring | Error / disconnected |
+| Red | ring | Disconnected |
+| Red | dot | Error |
 | Blue | dot | Operation in progress |
 
 ## Docker Simulation Environment
@@ -428,8 +429,9 @@ Tests cover:
 - Array length resolution (Symbol Object dimensions, bisecting index probe, caching)
 - Bit manipulation (getBit, setBit, buildBitMasks)
 - CIP status/type name resolution, including Connection Manager extended status and the reason behind a general error (`0xFF`)
-- PCCC address parsing (all file types, sub-elements, bit access)
+- PCCC address parsing (standard file types: O, I, S, B, T, C, N, F, ST, L; sub-elements; bit access) and batch list/map normalization
 - PCCC command building and response parsing
+- **cip-pccc-read** — single-address reads, sequential heterogeneous batch reads (array and alias map), polling, backpressure, and partial failure vs. connection/timeout fail-fast behavior
 - CIP path building (8-bit/16-bit segments, attributeId edge cases)
 - **Forward_Open framing** — strict PowerFlex 525 acceptance (transport byte, Connection Point vs Instance segments, electronic key parsing)
 - **cip-read end-to-end** — the real node reads whole arrays, nested UDTs, arrays of UDTs, ranges, program-scoped tags and batches from the ControlLogix simulator, over fragmented responses
@@ -458,15 +460,14 @@ npm run sim:pf525
 }
 ```
 
-Batch read (`msg.tags`) — `payload` is an array in the order requested, and a tag that
-could not be read carries an `error` string instead of a value:
+Batch read (`msg.tags`) — `payload` is an array in the order requested. Plain scalar tags are read together via `readTagGroup`; if that grouped read fails (for example on a missing scalar tag), the whole batch fails and raises a Catch error with no output message. Individually read entries (arrays, UDT/STRUCT tags, bit accesses, ranges, or when Data Type is `ARRAY`/`STRUCT`) catch per-tag errors and return `{ tagName, value: null, type: "", error }`:
 
 ```json
 {
   "payload": [
     { "tagName": "MyDint", "value": 42, "type": "DINT" },
     { "tagName": "MyIntArray", "value": [100, 200, 300], "type": "INT" },
-    { "tagName": "Missing", "value": null, "type": "", "error": "..." }
+    { "tagName": "MissingArray[0..2]", "value": null, "type": "", "error": "..." }
   ],
   "timestamp": 1710000000000
 }
@@ -562,6 +563,8 @@ Multiple Service Packet:
 
 ### cip-pccc-read Output
 
+Single-address mode:
+
 ```json
 {
   "payload": 1234,
@@ -570,6 +573,59 @@ Multiple Service Packet:
   "timestamp": 1710000000000
 }
 ```
+
+Batch mode reads a heterogeneous list of addresses sequentially in one trigger or poll tick. Supply `msg.addresses` as an array or alias map, or configure the **Addresses** field (newline- or comma-separated, optionally `alias=address`, e.g. `cycle_count=N7:0`).
+
+Batch array (`msg.addresses = ["N7:0", "F8:5", "B3:0/5"]`):
+
+```json
+{
+  "payload": {
+    "N7:0": 1234,
+    "F8:5": 23.5,
+    "B3:0/5": true
+  },
+  "addresses": ["N7:0", "F8:5", "B3:0/5"],
+  "timestamp": 1710000000000
+}
+```
+
+Batch alias map (`msg.addresses = { "cycle_count": "N7:0", "temperature": "F8:5", "running": "B3:0/5" }` — directly usable as InfluxDB fields):
+
+```json
+{
+  "payload": {
+    "cycle_count": 1234,
+    "temperature": 23.5,
+    "running": true
+  },
+  "addresses": {
+    "cycle_count": "N7:0",
+    "temperature": "F8:5",
+    "running": "B3:0/5"
+  },
+  "timestamp": 1710000000000
+}
+```
+
+Alias keys are stored as plain JavaScript object properties, so avoid reserved property names such as `__proto__`.
+
+`msg.addresses` must be a non-empty array of non-empty strings or a non-empty plain object whose values are all non-empty strings; invalid containers, empty arrays/objects, or blank/non-string entries fail the entire batch before any PLC reads (no output message is sent and an error is raised for Catch nodes). Once normalized, if an individual address fails (invalid PCCC address syntax or PLC status error), `payload[key]` is set to `null` and `msg.errors[key]` carries the error string (`msg.errors` is omitted when all entries succeed). Connection losses or request timeouts fail fast with no output message.
+
+### cip-pccc-write Output
+
+```json
+{
+  "payload": {
+    "success": true,
+    "address": "N7:0",
+    "value": 1234,
+    "timestamp": 1710000000000
+  }
+}
+```
+
+Address-parsing errors and attempted PLC/write failures raise an error for Catch nodes and emit an output message with `payload.success: false` and `payload.error`. Preflight failures (disconnected endpoint, missing address, or empty/`null`/`undefined` value) raise an error for Catch nodes without sending an output message.
 
 ## Dependencies
 
