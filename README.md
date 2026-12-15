@@ -154,6 +154,8 @@ re-established, so a polled array costs one request per poll:
 | String | `ST9:0` | String file |
 | Long | `L10:0` | Long integer file |
 
+3-address commands (`FNC=0xA2` read / `FNC=0xAA` write) follow Allen-Bradley 1770-RM516 variable-length encoding (1 byte for file/element/sub-element values `0..254`, 3 bytes `[0xFF, low, high]` for `255..65535`). Integer reads and sequential batch reads (`N12:12`, `N33:14`) are verified byte-for-byte on a live SLC 5/05.
+
 ## Configuration
 
 ### cip-endpoint
@@ -430,8 +432,9 @@ Tests cover:
 - Bit manipulation (getBit, setBit, buildBitMasks)
 - CIP status/type name resolution, including Connection Manager extended status and the reason behind a general error (`0xFF`)
 - PCCC address parsing (standard file types: O, I, S, B, T, C, N, F, ST, L; sub-elements; bit access) and batch list/map normalization
-- PCCC command building and response parsing
-- **cip-pccc-read** — single-address reads, sequential heterogeneous batch reads (array and alias map), polling, backpressure, and partial failure vs. connection/timeout fail-fast behavior
+- PCCC command building and response parsing (1770-RM516 file type codes, 1-byte vs. extended `>= 255` 3-address framing, and CIP `ExecutePCCC` `0xCB` reply / `STS` / `EXT_STS` parsing)
+- **cip-pccc-read** — single-address reads, sequential heterogeneous batch reads (array and alias map), polling, backpressure, partial failure vs. connection/timeout fail-fast behavior, and immediate `STS=0x10` error propagation
+- **cip-pccc end-to-end** — real `cip-pccc-endpoint`, `cip-pccc-read`, and `cip-pccc-write` nodes against the MicroLogix simulator (scalar, multi-element, float, bit RMW, extended `>= 255` addressing, batch reads, and immediate `STS=0x10` handling)
 - CIP path building (8-bit/16-bit segments, attributeId edge cases)
 - **Forward_Open framing** — strict PowerFlex 525 acceptance (transport byte, Connection Point vs Instance segments, electronic key parsing)
 - **cip-read end-to-end** — the real node reads whole arrays, nested UDTs, arrays of UDTs, ranges, program-scoped tags and batches from the ControlLogix simulator, over fragmented responses

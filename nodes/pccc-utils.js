@@ -13,10 +13,15 @@ exports.PCCC_FNC = exports.PCCC_CMD = exports.PCCC_ERR = void 0;
 exports.pcccError = pcccError;
 exports.isPcccConnectionError = isPcccConnectionError;
 exports.parsePCCCAddress = parsePCCCAddress;
+exports.encodePCCCAddressField = encodePCCCAddressField;
+exports.decodePCCCAddressField = decodePCCCAddressField;
+exports.decodePCCCThreeAddrHeader = decodePCCCThreeAddrHeader;
+exports.buildPCCCThreeAddrHeader = buildPCCCThreeAddrHeader;
 exports.buildPCCCReadCommand = buildPCCCReadCommand;
 exports.buildPCCCWriteCommand = buildPCCCWriteCommand;
 exports.parsePCCCReadResponse = parsePCCCReadResponse;
 exports.buildCIPPcccMessage = buildCIPPcccMessage;
+exports.parseCIPPcccReply = parseCIPPcccReply;
 exports.pcccTypeName = pcccTypeName;
 exports.getResponseElementSize = getResponseElementSize;
 exports.parsePCCCAddressList = parsePCCCAddressList;
@@ -144,10 +149,90 @@ function parsePCCCAddress(addr) {
     };
 }
 /**
+ * Encode a PCCC 3-address field (fileNumber, elementNumber, or subElement)
+ * per 1770-RM516 ch. 7:
+ *   - 0..254 (< 0xFF): 1 byte
+ *   - 255..65535 (>= 0xFF): 3 bytes [0xFF, low, high] (uint16LE)
+ */
+function encodePCCCAddressField(value, fieldName = "field") {
+    if (!Number.isInteger(value) || value < 0 || value > 0xffff) {
+        throw new RangeError(`Invalid PCCC ${fieldName}: ${value} (expected integer 0..65535)`);
+    }
+    if (value < 0xff) {
+        return Buffer.from([value]);
+    }
+    const buf = Buffer.alloc(3);
+    buf[0] = 0xff;
+    buf.writeUInt16LE(value, 1);
+    return buf;
+}
+/**
+ * Decode a variable-length PCCC 3-address field starting at `offset`.
+ */
+function decodePCCCAddressField(buf, offset) {
+    if (offset < 0 || offset >= buf.length) {
+        throw new RangeError(`Truncated PCCC address field at offset ${offset} (buffer length ${buf.length})`);
+    }
+    const first = buf[offset];
+    if (first < 0xff) {
+        return { value: first, nextOffset: offset + 1 };
+    }
+    if (offset + 3 > buf.length) {
+        throw new RangeError(`Truncated extended PCCC address field at offset ${offset} (buffer length ${buf.length})`);
+    }
+    return {
+        value: buf.readUInt16LE(offset + 1),
+        nextOffset: offset + 3,
+    };
+}
+/**
+ * Decode a PCCC 3-address command header (byteSize + fileNumber + fileType + elementNumber + subElement).
+ */
+function decodePCCCThreeAddrHeader(buf) {
+    if (buf.length < 1) {
+        throw new RangeError("Truncated PCCC 3-address header: empty buffer");
+    }
+    const byteSize = buf[0];
+    const fileField = decodePCCCAddressField(buf, 1);
+    if (fileField.nextOffset >= buf.length) {
+        throw new RangeError("Truncated PCCC 3-address header: missing fileType");
+    }
+    const fileType = buf[fileField.nextOffset];
+    const elemField = decodePCCCAddressField(buf, fileField.nextOffset + 1);
+    const subField = decodePCCCAddressField(buf, elemField.nextOffset);
+    return {
+        byteSize,
+        fileNumber: fileField.value,
+        fileType,
+        elementNumber: elemField.value,
+        subElement: subField.value,
+        headerLength: subField.nextOffset,
+    };
+}
+/**
+ * Build a PCCC 3-address header:
+ * [ByteSize(1)] [FileNumber(1|3)] [FileType(1)] [ElementNumber(1|3)] [SubElement(1|3)]
+ */
+function buildPCCCThreeAddrHeader(byteCount, addr) {
+    if (!Number.isInteger(byteCount) || byteCount < 1 || byteCount > 0xff) {
+        throw new RangeError(`Invalid PCCC byte size: ${byteCount} (expected integer 1..255)`);
+    }
+    return Buffer.concat([
+        Buffer.from([byteCount]),
+        encodePCCCAddressField(addr.fileNumber, "fileNumber"),
+        Buffer.from([addr.fileType]),
+        encodePCCCAddressField(addr.elementNumber, "elementNumber"),
+        encodePCCCAddressField(addr.subElement, "subElement"),
+    ]);
+}
+/**
  * Build a PCCC "Protected Typed Logical Read with Three Address Fields" command.
  * CMD=0x0F, FNC=0xA2
  */
 function buildPCCCReadCommand(addr, elementCount = 1) {
+    if (!Number.isInteger(elementCount) || elementCount < 1) {
+        throw new RangeError(`Invalid PCCC element count: ${elementCount} (expected integer >= 1)`);
+    }
     const byteCount = addr.elementSize * elementCount;
     // For Timer/Counter/Control with sub-element, read just that word
     const effectiveByteCount = (addr.fileType === types_1.PCCCFileType.TIMER ||
@@ -156,15 +241,7 @@ function buildPCCCReadCommand(addr, elementCount = 1) {
         addr.subElement > 0
         ? 2 * elementCount // single word per element
         : byteCount;
-    const data = Buffer.alloc(7);
-    data[0] = effectiveByteCount; // byte size to read
-    data[1] = addr.fileNumber & 0xff; // file number (low byte)
-    data[2] = addr.fileType; // file type
-    data[3] = addr.elementNumber & 0xff; // element number (low byte)
-    data[4] = (addr.elementNumber >> 8) & 0xff; // element number (high byte)
-    data[5] = addr.subElement & 0xff; // sub-element number (low byte)
-    data[6] = (addr.subElement >> 8) & 0xff;
-    return data;
+    return buildPCCCThreeAddrHeader(effectiveByteCount, addr);
 }
 /**
  * Build a PCCC "Protected Typed Logical Write with Three Address Fields" command.
@@ -217,14 +294,7 @@ function buildPCCCWriteCommand(addr, value) {
             valueBytes.writeInt16LE(Number(value), 0);
         }
     }
-    const header = Buffer.alloc(7);
-    header[0] = valueBytes.length; // byte size
-    header[1] = addr.fileNumber & 0xff;
-    header[2] = addr.fileType;
-    header[3] = addr.elementNumber & 0xff;
-    header[4] = (addr.elementNumber >> 8) & 0xff;
-    header[5] = addr.subElement & 0xff;
-    header[6] = (addr.subElement >> 8) & 0xff;
+    const header = buildPCCCThreeAddrHeader(valueBytes.length, addr);
     return Buffer.concat([header, valueBytes]);
 }
 /**
@@ -312,6 +382,77 @@ function buildCIPPcccMessage(pcccCmd, pcccFnc, pcccData, tns = 0) {
     cipPath.copy(mr, 2);
     requestData.copy(mr, 2 + cipPath.length);
     return mr;
+}
+/**
+ * Parse a CIP Execute PCCC reply (service 0xCB).
+ * Per CIPandPCCC_v1_1 Table 6, the Requestor ID length byte includes itself
+ * (e.g. `07 01 00 78 56 34 12` is 7 bytes total), so PCCC starts at `dataOffset + reqIdLen`.
+ * Per 1770-RM516 ch. 8, `EXT_STS` is present only when `(sts & 0xF0) === 0xF0`.
+ */
+function parseCIPPcccReply(cipReply) {
+    if (cipReply.length < 4) {
+        return {
+            kind: "malformed",
+            reason: `CIP reply too short (${cipReply.length} bytes)`,
+        };
+    }
+    const service = cipReply[0];
+    const generalStatus = cipReply[2];
+    const addStatusSize = cipReply[3]; // in 16-bit words
+    const dataOffset = 4 + addStatusSize * 2;
+    if (generalStatus !== 0) {
+        if (cipReply.length > dataOffset) {
+            const responseData = cipReply.slice(dataOffset);
+            const reqIdLen = responseData[0];
+            if (reqIdLen >= 1 && responseData.length >= reqIdLen + 4) {
+                const tns = responseData.readUInt16LE(reqIdLen + 2);
+                return { kind: "cip_error", service, generalStatus, tns };
+            }
+        }
+        return { kind: "cip_error", service, generalStatus };
+    }
+    if (cipReply.length <= dataOffset) {
+        return {
+            kind: "malformed",
+            reason: `CIP reply missing PCCC payload (length=${cipReply.length}, dataOffset=${dataOffset})`,
+        };
+    }
+    const responseData = cipReply.slice(dataOffset);
+    const reqIdLen = responseData[0];
+    if (reqIdLen < 1) {
+        return {
+            kind: "malformed",
+            reason: `Invalid Requestor ID length: ${reqIdLen}`,
+        };
+    }
+    const pcccOffset = reqIdLen;
+    if (responseData.length < pcccOffset + 4) {
+        return {
+            kind: "malformed",
+            reason: `Truncated PCCC reply (length=${responseData.length}, pcccOffset=${pcccOffset})`,
+        };
+    }
+    const cmd = responseData[pcccOffset];
+    const sts = responseData[pcccOffset + 1];
+    const tns = responseData.readUInt16LE(pcccOffset + 2);
+    if (sts !== 0) {
+        if ((sts & 0xf0) === 0xf0 && responseData.length > pcccOffset + 4) {
+            return {
+                kind: "pccc_error",
+                tns,
+                cmd,
+                sts,
+                extSts: responseData[pcccOffset + 4],
+            };
+        }
+        return { kind: "pccc_error", tns, cmd, sts };
+    }
+    return {
+        kind: "ok",
+        tns,
+        cmd,
+        data: responseData.slice(pcccOffset + 4),
+    };
 }
 // PCCC command/function codes
 exports.PCCC_CMD = {

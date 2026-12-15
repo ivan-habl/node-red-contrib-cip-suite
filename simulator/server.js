@@ -1688,12 +1688,12 @@ function handleReadModifyWrite(tagName, dataBuf) {
  * PCCC packet: cmd(1) + sts(1) + tns(2) + fnc(1) + data(N)
  */
 function handleExecutePCCC(data) {
-  if (data.length < 7) return cipResponse(0x4b, 0x13);
+  if (data.length < 1) return cipResponse(0x4b, 0x13);
 
   const reqIdLen = data[0];
-  const pcccOffset = reqIdLen;
-  if (data.length < pcccOffset + 5) return cipResponse(0x4b, 0x13);
+  if (reqIdLen < 1 || data.length < reqIdLen + 5) return cipResponse(0x4b, 0x13);
 
+  const pcccOffset = reqIdLen;
   const pcccCmd = data[pcccOffset];
   const pcccSts = data[pcccOffset + 1];
   const pcccTns = data.readUInt16LE(pcccOffset + 2);
@@ -1714,14 +1714,11 @@ function handleExecutePCCC(data) {
     pcccReply = buildPCCCReply(pcccCmd | 0x40, 0x10, pcccTns, Buffer.alloc(0));
   }
 
-  // Wrap PCCC reply in CIP response
-  // Response data: requesterIdLen(1) + requesterIdData(N) + PCCC_reply
-  // reqIdLen = number of bytes that follow (vendorId(2) + serial(4) = 6)
-  const respData = Buffer.alloc(1 + 6 + pcccReply.length);
-  respData[0] = 6;                            // requester ID data length
-  respData.writeUInt16LE(0x0001, 1);          // vendor ID
-  respData.writeUInt32LE(0x12345678, 3);      // serial number
-  pcccReply.copy(respData, 7);                // PCCC reply at offset 1+6=7
+  // Wrap PCCC reply in CIP response:
+  // Echo Requestor ID from request (reqIdLen includes the length byte itself) + PCCC_reply
+  const respData = Buffer.alloc(reqIdLen + pcccReply.length);
+  data.copy(respData, 0, 0, reqIdLen);
+  pcccReply.copy(respData, reqIdLen);
 
   return cipResponse(0x4b, 0, respData);
 }
@@ -1735,20 +1732,64 @@ function buildPCCCReply(cmd, sts, tns, data) {
   return reply;
 }
 
-function handlePCCCRead(data, tns) {
-  if (data.length < 7) return buildPCCCReply(0x0f, 0x02, tns, Buffer.alloc(0));
+const PCCC_TYPE_MAP = {
+  0x84: "S",
+  0x85: "B",
+  0x86: "T",
+  0x87: "C",
+  0x88: "R",
+  0x89: "N",
+  0x8a: "F",
+  0x8b: "O",
+  0x8c: "I",
+  0x8d: "ST",
+  0x8e: "A",
+  0x8f: "D",
+  0x91: "L",
+};
 
+function decodePcccField(buf, offset) {
+  if (offset >= buf.length) return null;
+  const first = buf[offset];
+  if (first < 0xff) {
+    return { value: first, nextOffset: offset + 1 };
+  }
+  if (offset + 3 > buf.length) return null;
+  return { value: buf.readUInt16LE(offset + 1), nextOffset: offset + 3 };
+}
+
+function decodePcccThreeAddrHeader(data) {
+  if (data.length < 1) return null;
   const byteSize = data[0];
-  const fileNum = data[1];
-  const fileType = data[2];
-  const elemNum = data[3] | (data[4] << 8);
-  const subElem = data[5] | (data[6] << 8);
+  const fileField = decodePcccField(data, 1);
+  if (!fileField || fileField.nextOffset >= data.length) return null;
+  const fileType = data[fileField.nextOffset];
+  const elemField = decodePcccField(data, fileField.nextOffset + 1);
+  if (!elemField) return null;
+  const subField = decodePcccField(data, elemField.nextOffset);
+  if (!subField) return null;
+  return {
+    byteSize,
+    fileNum: fileField.value,
+    fileType,
+    elemNum: elemField.value,
+    subElem: subField.value,
+    offset: subField.nextOffset,
+  };
+}
 
-  // Map file type to PCCC tag
-  const typeMap = { 0x8a: "N", 0x8b: "F", 0x86: "B", 0x85: "S", 0x87: "T", 0x88: "C" };
-  const typeLetter = typeMap[fileType] || "N";
-  const pcccTag = tags.get(`_PCCC_${typeLetter}${fileNum}`);
+function handlePCCCRead(data, tns) {
+  const hdr = decodePcccThreeAddrHeader(data);
+  if (!hdr || hdr.offset !== data.length) {
+    return buildPCCCReply(0x0f, 0x10, tns, Buffer.alloc(0));
+  }
 
+  const typeLetter = PCCC_TYPE_MAP[hdr.fileType];
+  if (!typeLetter) {
+    return buildPCCCReply(0x0f, 0x10, tns, Buffer.alloc(0));
+  }
+
+  const pcccTag = tags.get(`_PCCC_${typeLetter}${hdr.fileNum}`);
   if (!pcccTag || !Array.isArray(pcccTag.value)) {
     return buildPCCCReply(0x0f, 0x10, tns, Buffer.alloc(0)); // illegal command
   }
@@ -1756,52 +1797,53 @@ function handlePCCCRead(data, tns) {
   const values = pcccTag.value;
   let respBuf;
 
-  if (fileType === 0x8b) {
+  if (hdr.fileType === 0x8a) {
     // Float
-    respBuf = Buffer.alloc(byteSize);
-    for (let i = 0; i < byteSize / 4 && elemNum + i < values.length; i++) {
-      respBuf.writeFloatLE(values[elemNum + i], i * 4);
+    respBuf = Buffer.alloc(hdr.byteSize);
+    for (let i = 0; i < hdr.byteSize / 4 && hdr.elemNum + i < values.length; i++) {
+      respBuf.writeFloatLE(values[hdr.elemNum + i], i * 4);
     }
   } else {
-    // Integer (16-bit)
-    respBuf = Buffer.alloc(byteSize);
-    for (let i = 0; i < byteSize / 2 && elemNum + i < values.length; i++) {
-      respBuf.writeInt16LE(values[elemNum + i], i * 2);
+    // Integer / Bit (16-bit)
+    respBuf = Buffer.alloc(hdr.byteSize);
+    for (let i = 0; i < hdr.byteSize / 2 && hdr.elemNum + i < values.length; i++) {
+      respBuf.writeUInt16LE(values[hdr.elemNum + i] & 0xffff, i * 2);
     }
   }
 
-  console.log(`  PCCC READ ${typeLetter}${fileNum}:${elemNum} (${byteSize} bytes)`);
+  console.log(`  PCCC READ ${typeLetter}${hdr.fileNum}:${hdr.elemNum} (${hdr.byteSize} bytes)`);
   return buildPCCCReply(0x0f, 0x00, tns, respBuf);
 }
 
 function handlePCCCWrite(data, tns) {
-  if (data.length < 7) return buildPCCCReply(0x0f, 0x02, tns, Buffer.alloc(0));
+  const hdr = decodePcccThreeAddrHeader(data);
+  if (!hdr || hdr.offset + hdr.byteSize !== data.length) {
+    return buildPCCCReply(0x0f, 0x10, tns, Buffer.alloc(0));
+  }
 
-  const byteSize = data[0];
-  const fileNum = data[1];
-  const fileType = data[2];
-  const elemNum = data[3] | (data[4] << 8);
-  const writeData = data.slice(7);
+  const typeLetter = PCCC_TYPE_MAP[hdr.fileType];
+  if (!typeLetter) {
+    return buildPCCCReply(0x0f, 0x10, tns, Buffer.alloc(0));
+  }
 
-  const typeMap = { 0x8a: "N", 0x8b: "F", 0x86: "B" };
-  const typeLetter = typeMap[fileType] || "N";
-  const pcccTag = tags.get(`_PCCC_${typeLetter}${fileNum}`);
-
+  const pcccTag = tags.get(`_PCCC_${typeLetter}${hdr.fileNum}`);
   if (!pcccTag || !Array.isArray(pcccTag.value)) {
     return buildPCCCReply(0x0f, 0x10, tns, Buffer.alloc(0));
   }
 
-  if (fileType === 0x8b) {
-    for (let i = 0; i < writeData.length / 4 && elemNum + i < pcccTag.value.length; i++) {
-      pcccTag.value[elemNum + i] = writeData.readFloatLE(i * 4);
+  const writeData = data.slice(hdr.offset);
+
+  if (hdr.fileType === 0x8a) {
+    for (let i = 0; i < writeData.length / 4 && hdr.elemNum + i < pcccTag.value.length; i++) {
+      pcccTag.value[hdr.elemNum + i] = writeData.readFloatLE(i * 4);
     }
   } else {
-    for (let i = 0; i < writeData.length / 2 && elemNum + i < pcccTag.value.length; i++) {
-      pcccTag.value[elemNum + i] = writeData.readInt16LE(i * 2);
+    for (let i = 0; i < writeData.length / 2 && hdr.elemNum + i < pcccTag.value.length; i++) {
+      pcccTag.value[hdr.elemNum + i] = writeData.readInt16LE(i * 2);
     }
   }
 
-  console.log(`  PCCC WRITE ${typeLetter}${fileNum}:${elemNum}`);
+  console.log(`  PCCC WRITE ${typeLetter}${hdr.fileNum}:${hdr.elemNum}`);
   return buildPCCCReply(0x0f, 0x00, tns, Buffer.alloc(0));
 }
 

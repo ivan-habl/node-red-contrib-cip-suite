@@ -264,76 +264,46 @@ module.exports = function (RED) {
             }
         };
         node._handleCIPReply = function (cipReply) {
-            // CIP reply format:
-            // service(1) + reserved(1) + generalStatus(1) + addStatusSize(1) + [addStatus] + data
-            if (cipReply.length < 4)
+            const parsed = (0, pccc_utils_1.parseCIPPcccReply)(cipReply);
+            if (parsed.kind === "malformed") {
+                node.warn(`Malformed CIP PCCC reply: ${parsed.reason}`);
                 return;
-            const service = cipReply[0];
-            const generalStatus = cipReply[2];
-            const addStatusSize = cipReply[3]; // in 16-bit words
-            const dataOffset = 4 + addStatusSize * 2;
-            if (generalStatus !== 0) {
-                // CIP error - extract TNS from PCCC data if possible
-                const errMsg = `CIP error: service=0x${(service & 0x7f).toString(16)} status=0x${generalStatus.toString(16)}`;
+            }
+            if (parsed.kind === "cip_error") {
+                const errMsg = `CIP error: service=0x${(parsed.service & 0x7f).toString(16)} status=0x${parsed.generalStatus.toString(16)}`;
                 node.warn(errMsg);
-                // Try to find the pending request from the PCCC response
-                if (cipReply.length > dataOffset + 7) {
-                    // After requester ID: cmd(1) + sts(1) + tns(2)
-                    const reqIdLen = cipReply[dataOffset];
-                    const pcccOffset = dataOffset + 1 + reqIdLen;
-                    if (cipReply.length >= pcccOffset + 4) {
-                        const tns = cipReply.readUInt16LE(pcccOffset + 2);
-                        const pending = node._pendingRequests.get(tns);
-                        if (pending) {
-                            clearTimeout(pending.timer);
-                            node._pendingRequests.delete(tns);
-                            pending.reject((0, pccc_utils_1.pcccError)(errMsg, pccc_utils_1.PCCC_ERR.STATUS));
-                            return;
-                        }
+                if (parsed.tns !== undefined) {
+                    const pending = node._pendingRequests.get(parsed.tns);
+                    if (pending) {
+                        clearTimeout(pending.timer);
+                        node._pendingRequests.delete(parsed.tns);
+                        pending.reject((0, pccc_utils_1.pcccError)(errMsg, pccc_utils_1.PCCC_ERR.STATUS));
                     }
+                    else {
+                        node.warn(`Received CIP error for unknown TNS ${parsed.tns}`);
+                    }
+                    return;
                 }
-                // Reject oldest pending if we can't find TNS
                 node._rejectOldest((0, pccc_utils_1.pcccError)(errMsg, pccc_utils_1.PCCC_ERR.STATUS));
                 return;
             }
-            if (cipReply.length <= dataOffset)
-                return;
-            const responseData = cipReply.slice(dataOffset);
-            // Response data: requesterIdLen(1) + requesterIdData(N) + pcccPacket
-            if (responseData.length < 1)
-                return;
-            const reqIdLen = responseData[0];
-            const pcccOffset = 1 + reqIdLen;
-            if (responseData.length < pcccOffset + 4)
-                return;
-            // PCCC reply: cmd(1) + sts(1) + tns(2) + [data]
-            const pcccCmd = responseData[pcccOffset];
-            const pcccSts = responseData[pcccOffset + 1];
-            const pcccTns = responseData.readUInt16LE(pcccOffset + 2);
-            const pending = node._pendingRequests.get(pcccTns);
+            const pending = node._pendingRequests.get(parsed.tns);
             if (!pending) {
-                node.warn(`Received PCCC response for unknown TNS ${pcccTns}`);
+                node.warn(`Received PCCC response for unknown TNS ${parsed.tns}`);
                 return;
             }
             clearTimeout(pending.timer);
-            node._pendingRequests.delete(pcccTns);
-            if (pcccSts !== 0) {
-                // PCCC STS byte: bits 0-3 = error code, bit 4 = EXT STS follows
-                const errCode = pcccSts & 0x0f;
-                const hasExtSts = (pcccSts & 0x10) !== 0;
-                let errMsg = `PCCC error: STS=0x${pcccSts.toString(16)}`;
-                if (hasExtSts && responseData.length > pcccOffset + 4) {
-                    const extSts = responseData[pcccOffset + 4];
-                    errMsg += ` EXT_STS=0x${extSts.toString(16)}`;
+            node._pendingRequests.delete(parsed.tns);
+            if (parsed.kind === "pccc_error") {
+                let errMsg = `PCCC error: STS=0x${parsed.sts.toString(16)}`;
+                if (parsed.extSts !== undefined) {
+                    errMsg += ` EXT_STS=0x${parsed.extSts.toString(16)}`;
                 }
                 pending.reject((0, pccc_utils_1.pcccError)(errMsg, pccc_utils_1.PCCC_ERR.STATUS));
                 return;
             }
-            // PCCC response data starts after cmd(1) + sts(1) + tns(2) = 4 bytes
-            // For typed reads, there's also FNC echo (1 byte) before data
-            const pcccDataOffset = pcccOffset + 4;
-            const pcccData = responseData.slice(pcccDataOffset);
-            pending.resolve(pcccData);
+            // PCCC response data starts immediately after cmd(1) + sts(1) + tns(2) = 4 bytes
+            pending.resolve(parsed.data);
         };
         node._rejectOldest = function (err) {
             const firstKey = node._pendingRequests.keys().next().value;

@@ -221,16 +221,15 @@ function connectionErrorText(general, extended = []) {
 // ── PCCC types ──
 var PCCCFileType;
 (function (PCCCFileType) {
-    PCCCFileType[PCCCFileType["OUTPUT"] = 130] = "OUTPUT";
-    PCCCFileType[PCCCFileType["INPUT"] = 131] = "INPUT";
-    PCCCFileType[PCCCFileType["STATUS"] = 133] = "STATUS";
-    PCCCFileType[PCCCFileType["BIT"] = 134] = "BIT";
-    PCCCFileType[PCCCFileType["TIMER"] = 135] = "TIMER";
-    PCCCFileType[PCCCFileType["COUNTER"] = 136] = "COUNTER";
-    PCCCFileType[PCCCFileType["CONTROL"] = 137] = "CONTROL";
-    PCCCFileType[PCCCFileType["INTEGER"] = 138] = "INTEGER";
-    PCCCFileType[PCCCFileType["FLOAT"] = 139] = "FLOAT";
-    PCCCFileType[PCCCFileType["MSD"] = 140] = "MSD";
+    PCCCFileType[PCCCFileType["STATUS"] = 132] = "STATUS";
+    PCCCFileType[PCCCFileType["BIT"] = 133] = "BIT";
+    PCCCFileType[PCCCFileType["TIMER"] = 134] = "TIMER";
+    PCCCFileType[PCCCFileType["COUNTER"] = 135] = "COUNTER";
+    PCCCFileType[PCCCFileType["CONTROL"] = 136] = "CONTROL";
+    PCCCFileType[PCCCFileType["INTEGER"] = 137] = "INTEGER";
+    PCCCFileType[PCCCFileType["FLOAT"] = 138] = "FLOAT";
+    PCCCFileType[PCCCFileType["OUTPUT"] = 139] = "OUTPUT";
+    PCCCFileType[PCCCFileType["INPUT"] = 140] = "INPUT";
     PCCCFileType[PCCCFileType["STRING"] = 141] = "STRING";
     PCCCFileType[PCCCFileType["ASCII"] = 142] = "ASCII";
     PCCCFileType[PCCCFileType["BCD"] = 143] = "BCD";

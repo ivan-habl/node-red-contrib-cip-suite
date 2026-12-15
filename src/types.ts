@@ -407,16 +407,15 @@ export interface CipControllerConfig {
 // ── PCCC types ──
 
 export enum PCCCFileType {
-  OUTPUT = 0x82,
-  INPUT = 0x83,
-  STATUS = 0x85,
-  BIT = 0x86,
-  TIMER = 0x87,
-  COUNTER = 0x88,
-  CONTROL = 0x89,
-  INTEGER = 0x8a,
-  FLOAT = 0x8b,
-  MSD = 0x8c,     // message storage/display
+  STATUS = 0x84,
+  BIT = 0x85,
+  TIMER = 0x86,
+  COUNTER = 0x87,
+  CONTROL = 0x88,
+  INTEGER = 0x89,
+  FLOAT = 0x8a,
+  OUTPUT = 0x8b,
+  INPUT = 0x8c,
   STRING = 0x8d,
   ASCII = 0x8e,
   BCD = 0x8f,

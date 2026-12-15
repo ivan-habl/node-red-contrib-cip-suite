@@ -1,5 +1,49 @@
 # Changelog
 
+## 0.2.4 — 2026-12-15
+
+Tested with unit tests and end-to-end against the bundled MicroLogix simulator. The
+PCCC protocol fixes (`ExecutePCCC` 10-byte `FNC=0xA2` framing, `PCCCFileType.INTEGER = 0x89`,
+and `0xCB` Requestor ID / `STS=0x00` reply parsing) and sequential batch reads were
+verified byte-for-byte on a live Allen-Bradley **SLC 5/05** (`10.0.0.86:44818`, reading
+`N12:12` = `5000` in 13.5 ms followed by `N33:14` 0.28 ms later). **Not yet tested on
+real SLC 5/05 hardware: PCCC writes (`FNC=0xAA`), extended addressing (`>= 255`), and
+non-integer file types (`F`, `B`, `T`, `C`, `S`, `O`, `I`, `ST`, `L`).**
+
+### Added
+
+- **cip-pccc-read** — **Heterogeneous batch reads.** Supply `msg.addresses` as an array of
+  addresses or an alias map object, or configure the editor **Addresses** list (newline- or
+  comma-separated, optionally `alias=address`). Entries are read sequentially over the TCP
+  session with per-entry partial failure (`payload[key] = null`, `msg.errors[key]`) on PLC
+  status or address-syntax errors and fail-fast on connection/timeout errors.
+
+### Fixed
+
+- **PCCC file type codes (`PCCCFileType`)** — Corrected the shifted file type codes in
+  `src/types.ts` to match Allen-Bradley 1770-RM516 ch. 7 (`S=0x84`, `B=0x85`, `T=0x86`,
+  `C=0x87`, `R=0x88`, `N=0x89`, `F=0x8A`, `O=0x8B`, `I=0x8C`, `ST=0x8D`, `A=0x8E`, `D=0x8F`,
+  `L=0x91`; previously `S`..`F` were off by `+1` and `O`/`I` used reserved codes), and
+  removed the unused `MSD` member that collided with `INPUT = 0x8C`.
+- **PCCC 3-address command framing (`FNC=0xA2` / `0xAA`)** — `buildPCCCReadCommand` and
+  `buildPCCCWriteCommand` now encode `fileNumber`, `elementNumber`, and `subElement` as
+  variable-length fields per 1770-RM516 ch. 7 (1 byte for `0..254`, 3 bytes
+  `[0xFF, low, high]` for `255..65535`) instead of always emitting 16-bit
+  `elementNumber`/`subElement` (which added two trailing `0x00` bytes and caused real
+  SLC 5/05 controllers to reply with `STS=0x10`). Added explicit bounds checks
+  (`ByteSize` 1..255, `elementCount >= 1`, address fields `0..65535`).
+- **cip-pccc-endpoint** — Fixed a +1 byte offset error when parsing `ExecutePCCC` (`0xCB`)
+  replies: per `CIPandPCCC_v1_1` Table 6, the Requestor ID length byte includes itself
+  (`pcccOffset = reqIdLen` instead of `1 + reqIdLen`), which previously discarded 4-byte
+  `STS=0x10` replies and shifted `TNS` reads until timeout. Fixed `EXT_STS` parsing so
+  `EXT_STS` is only read when `(STS & 0xF0) === 0xF0` (1770-RM516 ch. 8) instead of any odd
+  high nibble, and added `parseCIPPcccReply` with malformed-reply warnings.
+- **Simulator** — Updated the PCCC simulator (`simulator/server.js`, `simulator/tags.js`)
+  to use 1770-RM516 file type codes, variable-length 3-address headers, strict payload-length
+  checks (`STS=0x10` on mismatch), inclusive Requestor ID echoing, `writeUInt16LE` for
+  16-bit reads (fixing `RangeError` on `B3:0 = 0xabcd`), and `N7` elements past index `255`
+  (`N7:300`).
+
 ## 0.2.3 — 2026-11-24
 
 Thanks to [@Steve-Mcl](https://github.com/Steve-Mcl) for most of this release: the reports

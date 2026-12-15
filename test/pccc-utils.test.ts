@@ -1,9 +1,14 @@
 import {
   parsePCCCAddress,
+  encodePCCCAddressField,
+  decodePCCCAddressField,
+  decodePCCCThreeAddrHeader,
+  buildPCCCThreeAddrHeader,
   buildPCCCReadCommand,
   buildPCCCWriteCommand,
   parsePCCCReadResponse,
   buildCIPPcccMessage,
+  parseCIPPcccReply,
   pcccTypeName,
   getResponseElementSize,
   parsePCCCAddressList,
@@ -13,6 +18,26 @@ import {
   isPcccConnectionError,
 } from "../src/pccc-utils";
 import { PCCCFileType } from "../src/types";
+
+// ── PCCCFileType spec codes (1770-RM516 ch. 7) ──
+
+describe("PCCCFileType codes (1770-RM516)", () => {
+  it("matches exact Allen-Bradley PCCC file type hex codes", () => {
+    expect(PCCCFileType.STATUS).toBe(0x84);
+    expect(PCCCFileType.BIT).toBe(0x85);
+    expect(PCCCFileType.TIMER).toBe(0x86);
+    expect(PCCCFileType.COUNTER).toBe(0x87);
+    expect(PCCCFileType.CONTROL).toBe(0x88);
+    expect(PCCCFileType.INTEGER).toBe(0x89);
+    expect(PCCCFileType.FLOAT).toBe(0x8a);
+    expect(PCCCFileType.OUTPUT).toBe(0x8b);
+    expect(PCCCFileType.INPUT).toBe(0x8c);
+    expect(PCCCFileType.STRING).toBe(0x8d);
+    expect(PCCCFileType.ASCII).toBe(0x8e);
+    expect(PCCCFileType.BCD).toBe(0x8f);
+    expect(PCCCFileType.LONG).toBe(0x91);
+  });
+});
 
 // ── parsePCCCAddress ──
 
@@ -125,81 +150,200 @@ describe("parsePCCCAddress", () => {
   });
 });
 
+// ── 3-address field encoding/decoding ──
+
+describe("encodePCCCAddressField / decodePCCCAddressField", () => {
+  it("encodes 0..254 as 1 byte and 255..65535 as [0xFF, low, high]", () => {
+    expect(encodePCCCAddressField(0)).toEqual(Buffer.from([0x00]));
+    expect(encodePCCCAddressField(12)).toEqual(Buffer.from([0x0c]));
+    expect(encodePCCCAddressField(254)).toEqual(Buffer.from([0xfe]));
+    expect(encodePCCCAddressField(255)).toEqual(Buffer.from([0xff, 0xff, 0x00]));
+    expect(encodePCCCAddressField(256)).toEqual(Buffer.from([0xff, 0x00, 0x01]));
+    expect(encodePCCCAddressField(300)).toEqual(Buffer.from([0xff, 0x2c, 0x01]));
+    expect(encodePCCCAddressField(65535)).toEqual(Buffer.from([0xff, 0xff, 0xff]));
+  });
+
+  it("round-trips boundary values via decodePCCCAddressField", () => {
+    for (const v of [0, 12, 254, 255, 256, 300, 65535]) {
+      const encoded = encodePCCCAddressField(v);
+      const decoded = decodePCCCAddressField(encoded, 0);
+      expect(decoded.value).toBe(v);
+      expect(decoded.nextOffset).toBe(encoded.length);
+    }
+  });
+
+  it("throws RangeError for out-of-range or non-integer field values", () => {
+    expect(() => encodePCCCAddressField(-1, "elementNumber")).toThrow(RangeError);
+    expect(() => encodePCCCAddressField(65536, "elementNumber")).toThrow(RangeError);
+    expect(() => encodePCCCAddressField(1.5, "fileNumber")).toThrow(RangeError);
+  });
+});
+
 // ── buildPCCCReadCommand ──
 
 describe("buildPCCCReadCommand", () => {
-  it("builds read for N7:0", () => {
+  it("builds compact 5-byte read header for N7:0", () => {
     const addr = parsePCCCAddress("N7:0");
     const cmd = buildPCCCReadCommand(addr);
-    expect(cmd.length).toBe(7);
-    expect(cmd[0]).toBe(2);  // byte count = elementSize(2) * 1
-    expect(cmd[1]).toBe(7);  // file number
-    expect(cmd[2]).toBe(PCCCFileType.INTEGER); // file type
-    expect(cmd[3]).toBe(0);  // element low
-    expect(cmd[4]).toBe(0);  // element high
-    expect(cmd[5]).toBe(0);  // sub-element low
-    expect(cmd[6]).toBe(0);  // sub-element high
+    expect(cmd).toEqual(Buffer.from([0x02, 0x07, 0x89, 0x00, 0x00]));
+    expect(decodePCCCThreeAddrHeader(cmd)).toEqual({
+      byteSize: 2,
+      fileNumber: 7,
+      fileType: 0x89,
+      elementNumber: 0,
+      subElement: 0,
+      headerLength: 5,
+    });
   });
 
   it("builds read for F8:3 with count=2", () => {
     const addr = parsePCCCAddress("F8:3");
     const cmd = buildPCCCReadCommand(addr, 2);
-    expect(cmd[0]).toBe(8);  // 4 bytes * 2
-    expect(cmd[1]).toBe(8);  // file 8
-    expect(cmd[3]).toBe(3);  // element 3
+    expect(cmd).toEqual(Buffer.from([0x08, 0x08, 0x8a, 0x03, 0x00]));
   });
 
   it("builds read for timer sub-element T4:0.ACC (single word)", () => {
     const addr = parsePCCCAddress("T4:0.ACC");
     const cmd = buildPCCCReadCommand(addr);
-    expect(cmd[0]).toBe(2);  // single word for sub-element
-    expect(cmd[5]).toBe(2);  // sub-element ACC=2
+    expect(cmd).toEqual(Buffer.from([0x02, 0x04, 0x86, 0x00, 0x02]));
   });
 
   it("builds read for full timer T4:0 (6 bytes)", () => {
     const addr = parsePCCCAddress("T4:0");
     const cmd = buildPCCCReadCommand(addr);
     expect(cmd[0]).toBe(6);  // full element: 6 bytes
+    expect(cmd.length).toBe(5);
+  });
+
+  it("handles extended boundary values 254, 255, 256, 300 in file, element, and subElement", () => {
+    const n254 = buildPCCCReadCommand(parsePCCCAddress("N254:254"));
+    expect(n254).toEqual(Buffer.from([0x02, 0xfe, 0x89, 0xfe, 0x00]));
+
+    const n255 = buildPCCCReadCommand(parsePCCCAddress("N255:255"));
+    expect(n255).toEqual(Buffer.from([0x02, 0xff, 0xff, 0x00, 0x89, 0xff, 0xff, 0x00, 0x00]));
+
+    const n256 = buildPCCCReadCommand(parsePCCCAddress("N256:300"));
+    expect(n256).toEqual(Buffer.from([0x02, 0xff, 0x00, 0x01, 0x89, 0xff, 0x2c, 0x01, 0x00]));
+
+    const withSub255 = buildPCCCThreeAddrHeader(2, {
+      fileType: PCCCFileType.INTEGER,
+      fileNumber: 7,
+      elementNumber: 255,
+      subElement: 300,
+      bitNumber: null,
+      typeLetter: "N",
+      elementSize: 2,
+      displayAddress: "N7:255.300",
+    });
+    expect(withSub255).toEqual(
+      Buffer.from([0x02, 0x07, 0x89, 0xff, 0xff, 0x00, 0xff, 0x2c, 0x01])
+    );
+    expect(decodePCCCThreeAddrHeader(withSub255)).toEqual({
+      byteSize: 2,
+      fileNumber: 7,
+      fileType: 0x89,
+      elementNumber: 255,
+      subElement: 300,
+      headerLength: 9,
+    });
+  });
+
+  it("throws RangeError on invalid count, byteSize > 255, or out-of-range elementNumber", () => {
+    expect(() => buildPCCCReadCommand(parsePCCCAddress("N7:0"), 0)).toThrow(RangeError);
+    expect(() => buildPCCCReadCommand(parsePCCCAddress("N7:0"), -1)).toThrow(RangeError);
+    expect(() => buildPCCCReadCommand(parsePCCCAddress("N7:0"), 200)).toThrow(RangeError);
+    expect(() => buildPCCCReadCommand(parsePCCCAddress("ST9:0"), 4)).toThrow(RangeError);
+    expect(() =>
+      buildPCCCReadCommand({
+        ...parsePCCCAddress("N7:0"),
+        elementNumber: 65536,
+      })
+    ).toThrow(RangeError);
+    expect(() =>
+      buildPCCCReadCommand({
+        ...parsePCCCAddress("N7:0"),
+        elementNumber: -1,
+      })
+    ).toThrow(RangeError);
   });
 });
 
 // ── buildPCCCWriteCommand ──
 
 describe("buildPCCCWriteCommand", () => {
-  it("builds write for N7:0 = 42", () => {
+  it("builds compact 5-byte header + write value for N7:0 = 42", () => {
     const addr = parsePCCCAddress("N7:0");
     const cmd = buildPCCCWriteCommand(addr, 42);
-    expect(cmd.length).toBe(7 + 2); // header + 2 bytes INT
+    expect(cmd.length).toBe(5 + 2); // 5-byte header + 2 bytes INT
     expect(cmd[0]).toBe(2);  // byte size
-    expect(cmd.readInt16LE(7)).toBe(42); // value
+    expect(cmd[2]).toBe(0x89);
+    expect(cmd.readInt16LE(5)).toBe(42); // value
   });
 
   it("builds write for F8:0 = 3.14", () => {
     const addr = parsePCCCAddress("F8:0");
     const cmd = buildPCCCWriteCommand(addr, 3.14);
-    expect(cmd.length).toBe(7 + 4);
-    expect(cmd.readFloatLE(7)).toBeCloseTo(3.14, 2);
+    expect(cmd.length).toBe(5 + 4);
+    expect(cmd[2]).toBe(0x8a);
+    expect(cmd.readFloatLE(5)).toBeCloseTo(3.14, 2);
   });
 
   it("builds write for boolean B3:0 = true", () => {
     const addr = parsePCCCAddress("B3:0");
     const cmd = buildPCCCWriteCommand(addr, true);
-    expect(cmd.readInt16LE(7)).toBe(1);
+    expect(cmd.length).toBe(5 + 2);
+    expect(cmd[2]).toBe(0x85);
+    expect(cmd.readInt16LE(5)).toBe(1);
   });
 
   it("builds write for string ST9:0", () => {
     const addr = parsePCCCAddress("ST9:0");
     const cmd = buildPCCCWriteCommand(addr, "Hello");
-    expect(cmd.length).toBe(7 + 84);
-    expect(cmd.readUInt16LE(7)).toBe(5); // string length
-    expect(cmd.slice(9, 14).toString("ascii")).toBe("Hello");
+    expect(cmd.length).toBe(5 + 84);
+    expect(cmd.readUInt16LE(5)).toBe(5); // string length
+    expect(cmd.slice(7, 12).toString("ascii")).toBe("Hello");
   });
 
   it("builds write for long L10:0 = 100000", () => {
     const addr = parsePCCCAddress("L10:0");
     const cmd = buildPCCCWriteCommand(addr, 100000);
-    expect(cmd.readInt32LE(7)).toBe(100000);
+    expect(cmd.length).toBe(5 + 4);
+    expect(cmd.readInt32LE(5)).toBe(100000);
   });
+
+  it("uses extended 3-byte address encoding for >= 255 in write commands", () => {
+    const cmd = buildPCCCWriteCommand(parsePCCCAddress("N255:300"), 1234);
+    expect(cmd.slice(0, 9)).toEqual(
+      Buffer.from([0x02, 0xff, 0xff, 0x00, 0x89, 0xff, 0x2c, 0x01, 0x00])
+    );
+    expect(cmd.readInt16LE(9)).toBe(1234);
+  });
+
+  const fieldMatrix: Array<["fileNumber" | "elementNumber" | "subElement", number]> = [];
+  for (const field of ["fileNumber", "elementNumber", "subElement"] as const) {
+    for (const val of [0, 12, 254, 255, 256, 300]) {
+      fieldMatrix.push([field, val]);
+    }
+  }
+
+  it.each(fieldMatrix)(
+    "round-trips %s=%d in both read and write 3-address headers",
+    (field, value) => {
+      const addr = {
+        ...parsePCCCAddress("N7:1"),
+        [field]: value,
+      };
+      const readCmd = buildPCCCReadCommand(addr);
+      const decodedRead = decodePCCCThreeAddrHeader(readCmd);
+      expect(decodedRead[field]).toBe(value);
+      expect(decodedRead.headerLength).toBe(readCmd.length);
+
+      const writeCmd = buildPCCCWriteCommand(addr, 4321);
+      const decodedWrite = decodePCCCThreeAddrHeader(writeCmd);
+      expect(decodedWrite[field]).toBe(value);
+      expect(writeCmd.readInt16LE(decodedWrite.headerLength)).toBe(4321);
+    }
+  );
 });
 
 // ── parsePCCCReadResponse ──
@@ -311,6 +455,112 @@ describe("buildCIPPcccMessage", () => {
     const msg = buildCIPPcccMessage(0x0f, 0xa2, data, 5);
     // Total = 2(service+pathSize) + 4(path) + 7(reqId) + 5(pcccHeader) + 3(data) = 21
     expect(msg.length).toBe(21);
+  });
+
+  it("matches exact tcpdump wire bytes for N12:12 (TNS=0x0082)", () => {
+    const readCmd = buildPCCCReadCommand(parsePCCCAddress("N12:12"), 1);
+    const msg = buildCIPPcccMessage(0x0f, 0xa2, readCmd, 0x0082);
+    expect(msg).toEqual(
+      Buffer.from(
+        "4b0220672401070100785634120f008200a2020c890c00",
+        "hex"
+      )
+    );
+  });
+});
+
+// ── parseCIPPcccReply ──
+
+describe("parseCIPPcccReply", () => {
+  it("parses exact tcpdump STS=0x10 error reply without dropping it", () => {
+    const reply = Buffer.from("cb000000070100785634124f108200", "hex");
+    expect(parseCIPPcccReply(reply)).toEqual({
+      kind: "pccc_error",
+      tns: 0x0082,
+      cmd: 0x4f,
+      sts: 0x10,
+    });
+  });
+
+  it("parses successful read reply for N12:12 (value 1337 = 0x0539)", () => {
+    const reply = Buffer.from("cb000000070100785634124f0082003905", "hex");
+    const parsed = parseCIPPcccReply(reply);
+    expect(parsed).toEqual({
+      kind: "ok",
+      tns: 0x0082,
+      cmd: 0x4f,
+      data: Buffer.from([0x39, 0x05]),
+    });
+    if (parsed.kind === "ok") {
+      expect(parsePCCCReadResponse(parsed.data, parsePCCCAddress("N12:12"))).toBe(1337);
+    }
+  });
+
+  it("extracts EXT_STS only when (STS & 0xF0) === 0xF0", () => {
+    const f0Reply = Buffer.from("cb000000070100785634124fF0820006", "hex");
+    expect(parseCIPPcccReply(f0Reply)).toEqual({
+      kind: "pccc_error",
+      tns: 0x0082,
+      cmd: 0x4f,
+      sts: 0xf0,
+      extSts: 0x06,
+    });
+
+    const sts50WithExtra = Buffer.from("cb000000070100785634124f508200aa", "hex");
+    const parsed50 = parseCIPPcccReply(sts50WithExtra);
+    expect(parsed50).toEqual({
+      kind: "pccc_error",
+      tns: 0x0082,
+      cmd: 0x4f,
+      sts: 0x50,
+    });
+    expect("extSts" in parsed50).toBe(false);
+
+    const f0Without5th = Buffer.from("cb000000070100785634124ff08200", "hex");
+    const parsedF0Short = parseCIPPcccReply(f0Without5th);
+    expect(parsedF0Short).toEqual({
+      kind: "pccc_error",
+      tns: 0x0082,
+      cmd: 0x4f,
+      sts: 0xf0,
+    });
+    expect("extSts" in parsedF0Short).toBe(false);
+  });
+
+  it("supports variable Requestor ID length (e.g. 9 bytes)", () => {
+    const reply = Buffer.from("cb00000009010078563412abcd4f0034122a00", "hex");
+    expect(parseCIPPcccReply(reply)).toEqual({
+      kind: "ok",
+      tns: 0x1234,
+      cmd: 0x4f,
+      data: Buffer.from([0x2a, 0x00]),
+    });
+  });
+
+  it("parses CIP generalStatus !== 0 with addStatusSize=0 and addStatusSize=1", () => {
+    const cipErrNoTns = Buffer.from("cb000800", "hex");
+    expect(parseCIPPcccReply(cipErrNoTns)).toEqual({
+      kind: "cip_error",
+      service: 0xcb,
+      generalStatus: 0x08,
+    });
+
+    const cipErrWithAddStatusAndTns = Buffer.from(
+      "cb001f013412070100785634124f108200",
+      "hex"
+    );
+    expect(parseCIPPcccReply(cipErrWithAddStatusAndTns)).toEqual({
+      kind: "cip_error",
+      service: 0xcb,
+      generalStatus: 0x1f,
+      tns: 0x0082,
+    });
+  });
+
+  it("returns malformed for truncated or invalid replies", () => {
+    expect(parseCIPPcccReply(Buffer.from("cb0000", "hex")).kind).toBe("malformed");
+    expect(parseCIPPcccReply(Buffer.from("cb0000000001020304", "hex")).kind).toBe("malformed");
+    expect(parseCIPPcccReply(Buffer.from("cb000000070100785634124f1082", "hex")).kind).toBe("malformed");
   });
 });
 

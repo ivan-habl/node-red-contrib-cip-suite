@@ -1,5 +1,5 @@
 import { EventEmitter } from "events";
-import { PCCC_ERR, pcccError } from "../src/pccc-utils";
+import { decodePCCCThreeAddrHeader, PCCC_ERR, pcccError } from "../src/pccc-utils";
 import { PCCCFileType } from "../src/types";
 
 let pcccReadCtor: any;
@@ -28,11 +28,13 @@ function loadModules() {
 }
 
 function encodeCannedResponse(data: Buffer): Buffer {
-  const byteCount = data[0];
-  const fileNum = data[1];
-  const fileType = data[2];
-  const elemNum = data.readUInt16LE(3);
-  const subElem = data.readUInt16LE(5);
+  const {
+    byteSize: byteCount,
+    fileNumber: fileNum,
+    fileType,
+    elementNumber: elemNum,
+    subElement: subElem,
+  } = decodePCCCThreeAddrHeader(data);
 
   if (fileType === PCCCFileType.INTEGER) {
     const count = Math.max(1, byteCount / 2);
@@ -363,7 +365,8 @@ describe("partial failure vs fail-fast", () => {
 
   it("fails fast if endpoint becomes disconnected after an error", async () => {
     const { node, ep } = makeReadNode({}, jest.fn((_c, _f, data: Buffer) => {
-      if (data[1] === 7 && data.readUInt16LE(3) === 1) {
+      const hdr = decodePCCCThreeAddrHeader(data);
+      if (hdr.fileNumber === 7 && hdr.elementNumber === 1) {
         ep.connected = false;
         return Promise.reject(pcccError("PCCC error: STS=0x10", PCCC_ERR.STATUS));
       }
@@ -472,9 +475,167 @@ describe("cip-pccc-endpoint error codes", () => {
       retryInterval: "5000",
     });
 
-    await expect(epNode.sendPCCC(0x0f, 0xa2, Buffer.alloc(7))).rejects.toMatchObject({
+    await expect(epNode.sendPCCC(0x0f, 0xa2, Buffer.alloc(5))).rejects.toMatchObject({
       message: "Not connected",
       code: PCCC_ERR.CONNECTION,
     });
+  });
+
+  it("rejects immediately with PCCC_STATUS on raw tcpdump STS=0x10 reply instead of timing out", async () => {
+    const epNode: any = new EventEmitter();
+    epNode.log = jest.fn();
+    epNode.warn = jest.fn();
+    epNode.error = jest.fn();
+    pcccEndpointCtor.call(epNode, {
+      id: "ep_real",
+      name: "ep",
+      address: "127.0.0.1",
+      port: "44818",
+      connTimeout: "3000",
+      retryInterval: "5000",
+    });
+
+    epNode.connected = true;
+    epNode._sessionHandle = 1;
+    epNode._tns = 0x0081; // nextTNS() -> 0x0082
+    epNode._socket = { write: jest.fn() };
+
+    const promise = epNode.sendPCCC(
+      0x0f,
+      0xa2,
+      Buffer.from([0x02, 0x0c, 0x89, 0x0c, 0x00])
+    );
+
+    expect(epNode._socket.write).toHaveBeenCalledTimes(1);
+    const written: Buffer = epNode._socket.write.mock.calls[0][0];
+    // 24-byte ENIP header + 16-byte SendRRData CPF header = 40 bytes before CIP ExecutePCCC payload
+    expect(written.slice(40)).toEqual(
+      Buffer.from("4b0220672401070100785634120f008200a2020c890c00", "hex")
+    );
+
+    epNode._handleCIPReply(
+      Buffer.from("cb000000070100785634124f108200", "hex")
+    );
+
+    await expect(promise).rejects.toMatchObject({
+      message: "PCCC error: STS=0x10",
+      code: PCCC_ERR.STATUS,
+    });
+  });
+
+  it("formats EXT_STS when STS=0xF0 includes 5th byte and omits it when absent", async () => {
+    const epNode: any = new EventEmitter();
+    epNode.log = jest.fn();
+    epNode.warn = jest.fn();
+    epNode.error = jest.fn();
+    pcccEndpointCtor.call(epNode, {
+      id: "ep_real",
+      name: "ep",
+      address: "127.0.0.1",
+      port: "44818",
+      connTimeout: "3000",
+      retryInterval: "5000",
+    });
+    epNode.connected = true;
+    epNode._sessionHandle = 1;
+    epNode._tns = 0x0081;
+    epNode._socket = { write: jest.fn() };
+
+    const p1 = epNode.sendPCCC(0x0f, 0xa2, Buffer.from([0x02, 0x0c, 0x89, 0x0c, 0x00]));
+    epNode._handleCIPReply(Buffer.from("cb000000070100785634124ff0820006", "hex"));
+    await expect(p1).rejects.toMatchObject({
+      message: "PCCC error: STS=0xf0 EXT_STS=0x6",
+      code: PCCC_ERR.STATUS,
+    });
+
+    const p2 = epNode.sendPCCC(0x0f, 0xa2, Buffer.from([0x02, 0x0c, 0x89, 0x0c, 0x00]));
+    epNode._handleCIPReply(Buffer.from("cb000000070100785634124ff08300", "hex"));
+    await expect(p2).rejects.toMatchObject({
+      message: "PCCC error: STS=0xf0",
+      code: PCCC_ERR.STATUS,
+    });
+  });
+
+  it("handles cip_error by TNS, ignores unknown TNS without rejecting oldest, and falls back when TNS missing", async () => {
+    const epNode: any = new EventEmitter();
+    epNode.log = jest.fn();
+    epNode.warn = jest.fn();
+    epNode.error = jest.fn();
+    pcccEndpointCtor.call(epNode, {
+      id: "ep_real",
+      name: "ep",
+      address: "127.0.0.1",
+      port: "44818",
+      connTimeout: "3000",
+      retryInterval: "5000",
+    });
+    epNode.connected = true;
+    epNode._sessionHandle = 1;
+    epNode._tns = 0x0080;
+    epNode._socket = { write: jest.fn() };
+
+    // Request 1 -> TNS=0x0081, Request 2 -> TNS=0x0082
+    const p1 = epNode.sendPCCC(0x0f, 0xa2, Buffer.from([0x02, 0x0c, 0x89, 0x0c, 0x00]));
+    const p2 = epNode.sendPCCC(0x0f, 0xa2, Buffer.from([0x02, 0x0c, 0x89, 0x0d, 0x00]));
+
+    // Unknown TNS=0x0099 must NOT reject p1 or p2
+    epNode._handleCIPReply(
+      Buffer.from("cb001f013412070100785634124f109900", "hex")
+    );
+    expect(epNode.warn).toHaveBeenCalledWith("Received CIP error for unknown TNS 153");
+    expect(epNode._pendingRequests.size).toBe(2);
+
+    // Matching TNS=0x0082 rejects only p2, leaving p1 intact
+    epNode._handleCIPReply(
+      Buffer.from("cb001f013412070100785634124f108200", "hex")
+    );
+    await expect(p2).rejects.toMatchObject({
+      message: "CIP error: service=0x4b status=0x1f",
+      code: PCCC_ERR.STATUS,
+    });
+    expect(epNode._pendingRequests.size).toBe(1);
+
+    // CIP error without TNS falls back to _rejectOldest (rejects p1)
+    epNode._handleCIPReply(Buffer.from("cb000800", "hex"));
+    await expect(p1).rejects.toMatchObject({
+      message: "CIP error: service=0x4b status=0x8",
+      code: PCCC_ERR.STATUS,
+    });
+    expect(epNode._pendingRequests.size).toBe(0);
+  });
+
+  it("resolves with payload data on raw tcpdump-style success reply and warns on malformed", async () => {
+    const epNode: any = new EventEmitter();
+    epNode.log = jest.fn();
+    epNode.warn = jest.fn();
+    epNode.error = jest.fn();
+    pcccEndpointCtor.call(epNode, {
+      id: "ep_real",
+      name: "ep",
+      address: "127.0.0.1",
+      port: "44818",
+      connTimeout: "3000",
+      retryInterval: "5000",
+    });
+
+    epNode.connected = true;
+    epNode._sessionHandle = 1;
+    epNode._tns = 0x0081;
+    epNode._socket = { write: jest.fn() };
+
+    const promise = epNode.sendPCCC(
+      0x0f,
+      0xa2,
+      Buffer.from([0x02, 0x0c, 0x89, 0x0c, 0x00])
+    );
+
+    epNode._handleCIPReply(
+      Buffer.from("cb000000070100785634124f0082003905", "hex")
+    );
+
+    await expect(promise).resolves.toEqual(Buffer.from([0x39, 0x05]));
+
+    epNode._handleCIPReply(Buffer.from("cb0000", "hex"));
+    expect(epNode.warn).toHaveBeenCalledWith(expect.stringContaining("Malformed CIP PCCC reply"));
   });
 });

@@ -191,9 +191,10 @@ function createMicro800Tags() {
 function createMicroLogixTags() {
   const tags = new Map();
 
-  // PCCC register files (primary interface)
-  tags.set("_PCCC_N7", pcccTag("_PCCC_N7", "PCCC_INT", "Integer",
-    [0, 100, 200, 300, 400, 500, 600, 700, 800, 900], 7));
+  // PCCC register files (primary interface; N7 extends past 255 to exercise 0xFF addressing)
+  const n7Values = [0, 100, 200, 300, 400, 500, 600, 700, 800, 900];
+  while (n7Values.length <= 300) n7Values.push(0);
+  tags.set("_PCCC_N7", pcccTag("_PCCC_N7", "PCCC_INT", "Integer", n7Values, 7));
   tags.set("_PCCC_F8", pcccTag("_PCCC_F8", "PCCC_FLOAT", "Float",
     [1.23, 4.56, 7.89, 10.11, 12.13], 8));
   tags.set("_PCCC_B3", pcccTag("_PCCC_B3", "PCCC_BIT", "Bit",
